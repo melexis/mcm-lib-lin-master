@@ -38,8 +38,50 @@ extern "C" {
 
 #include "lin_err.h"
 
+/** Inter-byte noise injection mode for conformance testing */
+typedef enum lin_noise_mode_e {
+    LIN_NOISE_OFF = 0,              /**< Normal operation (no noise injected) */
+    LIN_NOISE_INTERBYTE_GT_HALF = 1,/**< Dominant pulse > 0.5 Tbit before next start bit (N*baudrate 0xFF) */
+    LIN_NOISE_INTERBYTE_LT_HALF = 2 /**< Dominant pulse < 0.5 Tbit before next start bit (TX line invert) */
+} lin_noise_mode_t;
+
 /** Initialize the LIN master module */
 void linmaster_init(void);
+
+/** Set inter-byte dominant noise injection mode (defaults to 1/6 Tbit pulse width after data[0])
+ *
+ * @param[in]  mode  noise injection mode.
+ */
+void linmaster_set_noise_mode(lin_noise_mode_t mode);
+
+/** Set inter-byte dominant noise injection mode, custom pulse width, and target inter-byte space
+ *
+ * @param[in]  mode  noise injection mode.
+ * @param[in]  pulse_us  dominant pulse width in microseconds (0 = default 1/6 Tbit).
+ * @param[in]  byte_idx  inter-byte space index:
+ *                       0 = between PID and data[0],
+ *                       1..N = after data[byte_idx - 1] (e.g. 1 = between data[0] and data[1],
+ *                              data_len = between data[data_len - 1] and checksum).
+ */
+void linmaster_set_noise_config(lin_noise_mode_t mode, uint16_t pulse_us, uint8_t byte_idx);
+
+/** Get current inter-byte dominant noise injection mode
+ *
+ * @return  current noise injection mode.
+ */
+lin_noise_mode_t linmaster_get_noise_mode(void);
+
+/** Get current inter-byte dominant noise pulse width in microseconds
+ *
+ * @return  configured pulse width in microseconds (0 = default 1/6 Tbit).
+ */
+uint16_t linmaster_get_noise_pulse_us(void);
+
+/** Get current inter-byte space index where noise is injected
+ *
+ * @return  configured inter-byte space index.
+ */
+uint8_t linmaster_get_noise_byte_idx(void);
 
 /** Enable the LIN master module
  *

@@ -27,13 +27,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "hal/uart_hal.h"
 #include "driver/gpio.h"
+#include "soc/gpio_struct.h"
 
 #include "sdkconfig.h"
 
@@ -46,7 +49,11 @@ static const char *TAG = "lin";
 #define BUF_SIZE (128)
 #define LIN_MAX_FRAME_DATA 8
 #define LIN_MAX_TX_FRAME_SIZE (2 + LIN_MAX_FRAME_DATA + 1)
-#define LIN_MAX_RX_FRAME_SIZE (1 + 2 + LIN_MAX_FRAME_DATA + 1)
+#define LIN_MAX_RX_FRAME_SIZE (2 + 2 + LIN_MAX_FRAME_DATA + 1)
+
+static lin_noise_mode_t g_noise_mode = LIN_NOISE_OFF;
+static uint16_t g_noise_pulse_us = 0u;
+static uint8_t g_noise_byte_idx = 1u;
 
 /** Update a frame identifier with its parity bits
  *
@@ -81,6 +88,16 @@ static void linmaster_set_sleep_mode(void);
 
 /** Set the LIN transceiver in normal mode */
 static void linmaster_set_normal_mode(void);
+
+/** Inject a precise dominant pulse in IRAM by inverting the GPIO output matrix */
+static void IRAM_ATTR linmaster_inject_tx_pulse_iram(uint32_t pulse_us) {
+    portMUX_TYPE spinlock = portMUX_INITIALIZER_UNLOCKED;
+    portENTER_CRITICAL(&spinlock);
+    GPIO.func_out_sel_cfg[CONFIG_LIN_MASTER_TXD].inv_sel = 1u;
+    esp_rom_delay_us(pulse_us);
+    GPIO.func_out_sel_cfg[CONFIG_LIN_MASTER_TXD].inv_sel = 0u;
+    portEXIT_CRITICAL(&spinlock);
+}
 
 
 static uint8_t linmaster_fid_to_pid(uint8_t frame_id) {
@@ -236,6 +253,33 @@ lin_err_t linmaster_disable(void) {
     return LIN_OK;
 }
 
+void linmaster_set_noise_mode(lin_noise_mode_t mode) {
+    linmaster_set_noise_config(mode, 0u, 1u);
+}
+
+void linmaster_set_noise_config(lin_noise_mode_t mode, uint16_t pulse_us, uint8_t byte_idx) {
+    g_noise_mode = mode;
+    g_noise_pulse_us = pulse_us;
+    g_noise_byte_idx = byte_idx;
+    ESP_LOGI(TAG,
+             "inter-byte noise mode set to %d, pulse_us=%u, byte_idx=%u",
+             (int)mode,
+             (unsigned)pulse_us,
+             (unsigned)byte_idx);
+}
+
+lin_noise_mode_t linmaster_get_noise_mode(void) {
+    return g_noise_mode;
+}
+
+uint16_t linmaster_get_noise_pulse_us(void) {
+    return g_noise_pulse_us;
+}
+
+uint8_t linmaster_get_noise_byte_idx(void) {
+    return g_noise_byte_idx;
+}
+
 lin_err_t linmaster_send_wakeup(uint32_t pulse_time) {
     uint8_t dummy = 0;
     uart_set_baudrate(CONFIG_LIN_MASTER_UART_PORT_NUM, 9000000u / pulse_time);
@@ -262,9 +306,59 @@ lin_err_t linmaster_send_m2s(uint32_t baudrate,
     uart_set_baudrate(CONFIG_LIN_MASTER_UART_PORT_NUM, baudrate);
 /*    (void)uart_write_bytes_with_break(CONFIG_LIN_MASTER_UART_PORT_NUM, NULL, 0, 19); */
     (void)linmaster_generate_break(baudrate);
-    if (uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM,
-                         (const void *)frame,
-                         frame_len) != frame_len) {
+
+    size_t expected_rx_len = frame_len + 1u;
+    bool tx_ok = false;
+    size_t prefix_len = 2u + (size_t)g_noise_byte_idx;
+
+    if ((g_noise_mode != LIN_NOISE_OFF) && (data_len >= 1u) && (prefix_len < frame_len)) {
+        /* 1. Send Sync + PID + data bytes up to the target inter-byte space */
+        if (uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM,
+                             (const void *)frame,
+                             prefix_len) == (int)prefix_len) {
+            (void)uart_wait_tx_done(CONFIG_LIN_MASTER_UART_PORT_NUM, pdMS_TO_TICKS(15));
+
+            uint32_t pulse_us = (g_noise_pulse_us > 0u) ? (uint32_t)g_noise_pulse_us : (1000000u / (baudrate * 6u));
+            if (pulse_us == 0u) {
+                pulse_us = 1u;
+            }
+
+            if (g_noise_mode == LIN_NOISE_INTERBYTE_GT_HALF) {
+                /* 2a. Inject dominant pulse (> 0.5 Tbit before next start bit) using 0xFF at adjusted baudrate */
+                uint8_t glitch = 0xFFu;
+                uint32_t glitch_baud = 1000000u / pulse_us;
+                uart_set_baudrate(CONFIG_LIN_MASTER_UART_PORT_NUM, glitch_baud);
+                (void)uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM, (const char *)&glitch, 1);
+                (void)uart_wait_tx_done(CONFIG_LIN_MASTER_UART_PORT_NUM, pdMS_TO_TICKS(15));
+                uart_set_baudrate(CONFIG_LIN_MASTER_UART_PORT_NUM, baudrate);
+                expected_rx_len += 1u;
+            } else {
+                /* 2b. Inject dominant pulse (< 0.5 Tbit before next start bit) via GPIO matrix output inversion */
+                uint32_t pre_delay_us = 1000000u / (baudrate * 2u);
+                uint32_t post_delay_us = 1000000u / (baudrate * 4u);
+                esp_rom_delay_us(pre_delay_us);
+                linmaster_inject_tx_pulse_iram(pulse_us);
+                esp_rom_delay_us(post_delay_us);
+                expected_rx_len += 1u;
+            }
+
+            /* 3. Send remaining data bytes + checksum */
+            size_t rem_len = frame_len - prefix_len;
+            if (uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM,
+                                 (const void *)&frame[prefix_len],
+                                 rem_len) == (int)rem_len) {
+                tx_ok = true;
+            }
+        }
+    } else {
+        if (uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM,
+                             (const void *)frame,
+                             frame_len) == (int)frame_len) {
+            tx_ok = true;
+        }
+    }
+
+    if (!tx_ok) {
         retval = LIN_FAIL_TX_BUS_DRV_ERROR;
     } else {
         /* calculate timeout */
@@ -277,8 +371,9 @@ lin_err_t linmaster_send_m2s(uint32_t baudrate,
         uint8_t rx_frame[LIN_MAX_RX_FRAME_SIZE];
         int rx_len = uart_read_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM,
                                      rx_frame,
-                                     (uint32_t)(frame_len + 1),
+                                     (uint32_t)expected_rx_len,
                                      timeout_ticks);
+        (void)uart_wait_tx_done(CONFIG_LIN_MASTER_UART_PORT_NUM, timeout_ticks);
 
         ESP_LOG_BUFFER_HEX_LEVEL(TAG, rx_frame, rx_len, ESP_LOG_DEBUG);
     }
