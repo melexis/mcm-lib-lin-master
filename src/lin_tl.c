@@ -210,9 +210,13 @@ lin_err_t ld_receive_message(uint8_t* nad,
     uint16_t cf_ctr = 0u;
     size_t byte_ctr = 0;
 
-    if ((data != NULL) && (data_length != NULL) && (nad != NULL) && (baudrate > 0u)) {
+    if ((data != NULL) && (data_length != NULL) && (nad != NULL)) {
         *data = NULL;
         *data_length = 0;
+
+        if (baudrate == 0u) {
+            retval = LIN_FAIL_INTERNAL;
+        }
 
         while (retval == LIN_FAIL_UNKNOWN) {
             uint8_t frame_data[TL_FRAME_LEN];
