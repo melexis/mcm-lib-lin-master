@@ -237,6 +237,9 @@ lin_err_t linmaster_disable(void) {
 }
 
 lin_err_t linmaster_send_wakeup(uint32_t pulse_time) {
+    if (pulse_time == 0u) {
+        return LIN_FAIL_INTERNAL;
+    }
     uint8_t dummy = 0;
     uart_set_baudrate(CONFIG_LIN_MASTER_UART_PORT_NUM, 9000000u / pulse_time);
     uart_write_bytes(CONFIG_LIN_MASTER_UART_PORT_NUM, (char *)&dummy, 1);
@@ -250,6 +253,9 @@ lin_err_t linmaster_send_m2s(uint32_t baudrate,
                              uint8_t frame_id,
                              const uint8_t* data,
                              size_t data_len) {
+    if ((baudrate == 0u) || (data == NULL) || (data_len == 0u) || (data_len > LIN_MAX_FRAME_DATA)) {
+        return LIN_FAIL_INTERNAL;
+    }
     lin_err_t retval = LIN_OK;
     size_t frame_len = 2 + data_len + 1;
     uint8_t frame[LIN_MAX_TX_FRAME_SIZE];
@@ -291,6 +297,9 @@ lin_err_t linmaster_send_s2m(uint32_t baudrate,
                              uint8_t frame_id,
                              uint8_t* data,
                              size_t data_len) {
+    if ((baudrate == 0u) || (data == NULL) || (data_len == 0u) || (data_len > LIN_MAX_FRAME_DATA)) {
+        return LIN_FAIL_INTERNAL;
+    }
     lin_err_t retval = LIN_FAIL_UNKNOWN;
     size_t frame_len = 2 + data_len + 1;
     uint8_t frame[2];
