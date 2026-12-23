@@ -113,7 +113,9 @@ lin_err_t ld_send_message(uint8_t nad,
                           uint32_t inter_frame) {
     lin_err_t retval;
 
-    if ((data_length >= 1) && (data_length <= TL_MAX_DATA_LENGTH) && (data != NULL)) {
+    if ((baudrate == 0u) || (data == NULL)) {
+        retval = LIN_FAIL_INTERNAL;
+    } else if ((data_length >= 1) && (data_length <= TL_MAX_DATA_LENGTH)) {
         lin_err_t lin_stat;
 
         if (data_length > 6) {
@@ -208,7 +210,7 @@ lin_err_t ld_receive_message(uint8_t* nad,
     uint16_t cf_ctr = 0u;
     size_t byte_ctr = 0;
 
-    if ((data != NULL) && (data_length != NULL) && (nad != NULL)) {
+    if ((data != NULL) && (data_length != NULL) && (nad != NULL) && (baudrate > 0u)) {
         *data = NULL;
         *data_length = 0;
 
@@ -239,17 +241,22 @@ lin_err_t ld_receive_message(uint8_t* nad,
                              * frame_data[7] = data
                              */
                             if (*data == NULL) {
-                                uint8_t * payload = calloc(pci_r, sizeof(uint8_t));
-
-                                if (payload != NULL) {
-                                    memcpy(&payload[0], &frame_data[sf_sid], pci_r);
-                                    *data = payload;
-                                    *data_length = (size_t)pci_r;
-
-                                    retval = LIN_OK;
+                                if ((pci_r == 0u) || (pci_r > (sf_max_len - sf_sid))) {
+                                    retval = LIN_FAIL_TL_INV_DATALEN;
+                                    ESP_LOGE(TAG, "Invalid SF data length: %u", (unsigned int)pci_r);
                                 } else {
-                                    retval = LIN_FAIL_INTERNAL;
-                                    ESP_LOGE(TAG, "SF mem allocation failed");
+                                    uint8_t * payload = calloc(pci_r, sizeof(uint8_t));
+
+                                    if (payload != NULL) {
+                                        memcpy(&payload[0], &frame_data[sf_sid], pci_r);
+                                        *data = payload;
+                                        *data_length = (size_t)pci_r;
+
+                                        retval = LIN_OK;
+                                    } else {
+                                        retval = LIN_FAIL_INTERNAL;
+                                        ESP_LOGE(TAG, "SF mem allocation failed");
+                                    }
                                 }
                             } else {
                                 /* we did not expect to get a SF */
@@ -272,7 +279,7 @@ lin_err_t ld_receive_message(uint8_t* nad,
                              */
                             if (*data == NULL) {
                                 *data_length = (((size_t)(pci_r & 0x0Fu)) * 256) + (size_t)frame_data[2];
-                                if ((*data_length == 0) || (*data_length > TL_MAX_DATA_LENGTH)) {
+                                if ((*data_length <= (sf_max_len - sf_sid)) || (*data_length > TL_MAX_DATA_LENGTH)) {
                                     retval = LIN_FAIL_TL_INV_DATALEN;
                                     ESP_LOGE(TAG, "Invalid data length: %zu", *data_length);
                                 } else {
